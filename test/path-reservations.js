@@ -4,9 +4,10 @@ const t = require('tap')
 if (process.platform === 'win32') {
   process.env.TESTING_TAR_FAKE_PLATFORM = 'posix'
 }
-const { reserve } = t.mock('../lib/path-reservations.js', {
+const posixReservations = t.mock('../lib/path-reservations.js', {
   path: require('path').posix,
-})()
+})
+const { reserve } = posixReservations()
 delete process.env.TESTING_TAR_FAKE_PLATFORM
 if (process.platform !== 'win32') {
   process.env.TESTING_TAR_FAKE_PLATFORM = 'win32'
@@ -187,4 +188,110 @@ t.test('on windows, everything collides with everything', t => {
   }
   t.equal(reserve(['some/path'], f1), true)
   t.equal(reserve(['other/path'], f2), false)
+})
+
+t.test('the root waits for a task below it, and the reverse', t => {
+  const { reserve } = posixReservations()
+  const log = []
+  const task = (name, last) => done => {
+    log.push(`${name} start`)
+    setTimeout(() => {
+      log.push(`${name} end`)
+      done()
+      if (last) {
+        t.same(log, [
+          'below start',
+          'below end',
+          'root start',
+          'root end',
+          'after start',
+          'after end',
+        ])
+        t.end()
+      }
+    })
+  }
+  t.equal(reserve(['/a/b'], task('below')), true, 'below starts right away')
+  t.equal(reserve(['/'], task('root')), false, 'root waits for below')
+  t.equal(reserve(['/c'], task('after', true)), false, 'after waits for root')
+})
+
+// A path uses memory for its own parts, and not for each of its
+// parent paths. GHSA-7c32-79xj-j3jp.
+t.test('long paths with many parts use little memory', t => {
+  const { reserve } = posixReservations()
+  const path = i =>
+    Array.from({ length: 1024 }, () => `${i}`.padEnd(31, 'b')).join('/')
+  const held = []
+  const before = process.memoryUsage().heapUsed
+  for (let i = 0; i < 16; i++) {
+    t.equal(reserve([path(i)], done => held.push(done)), true, `path ${i}`)
+  }
+  const used = process.memoryUsage().heapUsed - before
+  t.equal(held.length, 16, 'all paths reserved at once')
+  held.forEach(done => done())
+  // 16 paths of 32 KiB. A string for each parent path of each one
+  // would be more than 250 MiB.
+  t.ok(used < 64 * 1024 * 1024, `${used} bytes`)
+  // the released paths are free to use again
+  let ran = false
+  t.equal(reserve([path(0)], done => {
+    ran = true
+    done()
+  }), true)
+  t.equal(ran, true)
+  t.end()
+})
+
+t.test('a path and a path below it in one reservation', t => {
+  const { reserve } = posixReservations()
+  const log = []
+  let doneX
+  t.equal(reserve(['x', 'x/y/z'], done => {
+    log.push('x')
+    doneX = done
+  }), true, 'x starts right away')
+  t.equal(reserve(['x/y/w'], done => {
+    log.push('w')
+    done()
+  }), false, 'w waits for x')
+  t.equal(reserve(['x/y/z'], done => {
+    log.push('z')
+    done()
+  }), false, 'z waits for x')
+  doneX()
+  t.same(log, ['x', 'w', 'z'])
+  // nothing is left behind, so every path is free again
+  t.equal(reserve(['x/y', 'x/y/z'], done => {
+    log.push('again')
+    done()
+  }), true, 'starts right away')
+  t.same(log, ['x', 'w', 'z', 'again'])
+  t.end()
+})
+
+t.test('tasks that share parent dirs', t => {
+  const { reserve } = posixReservations()
+  const log = []
+  const dones = {}
+  const task = name => done => {
+    log.push(name)
+    dones[name] = done
+  }
+  t.equal(reserve(['d/e/f'], task('f')), true)
+  t.equal(reserve(['d/e/g'], task('g')), true, 'shares d and d/e with f')
+  t.equal(reserve(['d/e'], task('e')), false, 'e waits for f and g')
+  t.equal(reserve(['d/e/h'], task('h')), false, 'h waits for e')
+  t.equal(reserve(['d/i'], task('i')), true, 'i shares d with all of them')
+  dones.f()
+  t.same(log, ['f', 'g', 'i'], 'e still waits for g')
+  dones.g()
+  t.same(log, ['f', 'g', 'i', 'e'], 'e runs when f and g are done')
+  dones.e()
+  t.same(log, ['f', 'g', 'i', 'e', 'h'], 'h runs when e is done')
+  dones.h()
+  dones.i()
+  t.equal(reserve(['d'], task('d')), true, 'd is free again')
+  dones.d()
+  t.end()
 })

@@ -37,3 +37,54 @@ t.test('normalize with strip slashes', t => {
   }
   t.end()
 })
+
+// A long path is not kept in the cache. GHSA-7c32-79xj-j3jp.
+t.test('a long string', t => {
+  const long1 = (cafe1 + '/').repeat(100)
+  const long2 = (cafe2 + '/').repeat(100)
+  t.equal(normalize(long1), normalize(long2), 'matching unicodes')
+  t.equal(normalize(long1), 'CAFE\u0301/'.repeat(100), 'normalized')
+  t.end()
+})
+
+t.test('a long string is not kept in the cache', t => {
+  // load a fresh copy of the module, and get a hold of its cache
+  // through the hasOwnProperty that it uses to look in the cache.
+  const { hasOwnProperty } = Object.prototype
+  let cache = null
+  let armed = false
+  Object.prototype.hasOwnProperty = function (key) {
+    if (armed) {
+      armed = false
+      cache = this
+    }
+    return hasOwnProperty.call(this, key)
+  }
+  let fresh
+  try {
+    fresh = t.mock('../lib/normalize-unicode.js', {})
+  } finally {
+    Object.prototype.hasOwnProperty = hasOwnProperty
+  }
+  // the first look in the cache is for this string
+  armed = true
+  const foo = fresh('foo')
+  armed = false
+  t.equal(foo, 'FOO')
+  t.not(cache, null, 'got the cache')
+  t.equal(cache.foo, 'FOO', 'short string cached')
+
+  const atLimit = 'x'.repeat(256)
+  t.equal(fresh(atLimit), 'X'.repeat(256))
+  t.equal(hasOwnProperty.call(cache, atLimit), true, '256 chars cached')
+
+  const long = (cafe1 + '/').repeat(100)
+  t.equal(fresh(long), 'CAFE\u0301/'.repeat(100))
+  t.equal(hasOwnProperty.call(cache, long), false, 'long string not cached')
+  // many long names do not grow the cache
+  for (let i = 0; i < 100; i++) {
+    fresh(`${i}`.padEnd(1024, 'x'))
+  }
+  t.same(Object.keys(cache).sort(), [atLimit, 'foo'].sort(), 'only short strings cached')
+  t.end()
+})
